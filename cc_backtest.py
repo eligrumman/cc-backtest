@@ -1062,18 +1062,36 @@ def run_stack(sessions: list, strategies: list, ctx: Any) -> dict:
         before_usd = total_cost(cur)
         before_tokens = total_tokens(cur)
         after = strat.transform(cur)
-        res.marginal_saving_usd = before_usd - total_cost(after)
-        res.marginal_saving_tokens = before_tokens - total_tokens(after)
-        cur = after
+        after_usd = total_cost(after)
+        marginal_usd = before_usd - after_usd
+        if marginal_usd < 0:
+            # Applying this strategy's transform on top of higher-priority
+            # strategies already applied would INCREASE cost. Do not apply
+            # it — keep `cur` unchanged, report zero marginal, and record why.
+            res.marginal_saving_usd = 0.0
+            res.marginal_saving_tokens = 0
+            res.details["skipped_in_stack"] = {
+                "reason": "no marginal benefit after higher-priority strategies",
+                "standalone_would_be": marginal_usd,
+            }
+        else:
+            res.marginal_saving_usd = marginal_usd
+            res.marginal_saving_tokens = before_tokens - total_tokens(after)
+            cur = after
 
     optimized_usd_all = total_cost(cur)
 
     # --- separate proven-only chain for the headline/score ---------------
+    # Applies the SAME skip logic: a proven strategy whose transform would
+    # raise cost on top of the proven chain so far is not applied.
     cur_proven = sessions
     for strat, res in pairs:
         if strat.tier != "proven":
             continue
-        cur_proven = strat.transform(cur_proven)
+        before_proven_usd = total_cost(cur_proven)
+        candidate = strat.transform(cur_proven)
+        if total_cost(candidate) - before_proven_usd < 0:
+            cur_proven = candidate
     optimized_usd_proven = total_cost(cur_proven)
 
     score = 0.0
@@ -2539,6 +2557,39 @@ CONF_META = {
 
 TIER_ORDER = {"proven": 0, "estimated": 1, "flagged": 2}
 
+TIER_TIP = {
+    "proven": "Proven = re-priced from your actual token counts. Never a projection.",
+    "estimated": "Estimated = a directional projection from a stated assumption. Never counted in your headline score.",
+    "flagged": "Flagged = a real lever we can't currently quantify from transcript data alone.",
+}
+
+SCORE_TIP = (
+    "How efficiently you're spending, 0-100, normalized to your total spend so it's comparable "
+    "across users. Higher is better; it counts only changes we proved against your real token counts."
+)
+BASELINE_TIP = "What you actually spent in this window, before any changes — the number every saving is measured against."
+PROVEN_SAVED_TIP = (
+    "Proven = re-priced from your actual token counts. This is the real, headline saving — "
+    "no assumptions about behavior you haven't shown."
+)
+ESTIMATED_ADDITIONAL_TIP = (
+    "Estimated = a directional projection from an assumption about your current setup; "
+    "never counted in your headline score."
+)
+MARGINAL_TIP = (
+    "What this change saves ON TOP of the changes ranked above it — so the column sums to "
+    "the true total with no double-counting."
+)
+ALONE_TIP = (
+    "What this change would save on its own, ignoring the others. Bigger than marginal when changes overlap."
+)
+
+
+def info_icon(tip: str) -> str:
+    """A tiny, keyboard-accessible (i) info affordance with a CSS/JS tooltip.
+    No external libraries, no network — pure inline markup."""
+    return f"<span class='info' tabindex='0' data-tip='{esc(tip)}'>&#9432;</span>"
+
 
 def _is_scalar(v: Any) -> bool:
     return v is None or isinstance(v, (str, int, float, bool))
@@ -2752,16 +2803,19 @@ def render(stack_result: dict, price_summary: dict, ctx: Any, window: str, meta:
             f"<div class='row-warning'>&#9888; {esc(conc_note)}</div>" if conc_note else ""
         )
 
+        title_tip = " ".join(t for t in (res.what, res.why) if t)[:280] or res.title
+        tier_tip = TIER_TIP.get(res.tier, "")
+
         rows_html.append(f"""
 <tr class="strat-row tier-{esc(res.tier)}" data-target="{row_id}">
   <td class="col-expand"><span class="chevron">&#9656;</span></td>
   <td class="col-title">
-    <div class="strat-title">{esc(res.title)}</div>
+    <div class="strat-title">{esc(res.title)} {info_icon(title_tip)}</div>
     <div class="strat-id">{esc(res.id)}</div>
     {warn_html}
   </td>
   <td class="col-badge">
-    <span class="badge {tier_meta['class']}">{tier_meta['label']}</span>
+    <span class="badge {tier_meta['class']}">{tier_meta['label']}</span>{info_icon(tier_tip)}
     {"<span class='badge conf-badge " + conf_class + "'>" + esc(res.confidence) + "</span>" if res.tier != "flagged" else ""}
   </td>
   <td class="col-money">{marginal_display}</td>
@@ -2856,23 +2910,35 @@ def render(stack_result: dict, price_summary: dict, ctx: Any, window: str, meta:
   <header class="hero">
     <div class="hero-top">
       <div class="hero-score">{score_svg}
-        <div class="score-caption">Efficiency Score — comparable across users regardless of spend.<br>
+        <div class="score-caption">Efficiency Score {info_icon(SCORE_TIP)} — comparable across users regardless of spend.<br>
           High = already efficient. Low = lots recoverable.</div>
       </div>
       <div class="hero-copy">
         <div class="hero-line">
-          In the last <strong>{window_esc}</strong> you spent <strong>{fmt_usd(baseline)}</strong>.
+          In the last <strong>{window_esc}</strong> you spent <strong>{fmt_usd(baseline)}</strong>{info_icon(BASELINE_TIP)}.
           Optimized (<span class="tag-proven">proven</span>): <strong>{fmt_usd(optimized_proven)}</strong>
-          &rarr; you could save <strong class="save-amount">{fmt_usd(proven_saved)}</strong> ({pct_saved}).
+          &rarr; you could save <strong class="save-amount">{fmt_usd(proven_saved)}</strong> ({pct_saved}) {info_icon(PROVEN_SAVED_TIP)}.
         </div>
         <div class="hero-line hero-line-estimated">
           With estimated changes too, potentially as low as <strong>{fmt_usd(optimized_all)}</strong>
-          <span class="hero-estimated-tag">(bracket only — not the headline; see ESTIMATE rows below)</span>.
+          <span class="hero-estimated-tag">(bracket only — not the headline; see ESTIMATE rows below)</span> {info_icon(ESTIMATED_ADDITIONAL_TIP)}.
         </div>
         <div class="hero-meta">{meta_line}</div>
       </div>
     </div>
   </header>
+
+  <details class="basics-strip">
+    <summary>How to read this report</summary>
+    <ul>
+      <li><strong>Score</strong> is 0-100, normalized to your spend, and only counts <strong>proven</strong> changes.</li>
+      <li><strong>Proven</strong> re-prices your real recorded tokens as if a change were already applied. <strong>Estimated</strong> projects a stated assumption onto your real usage — directionally useful, not guaranteed.</li>
+      <li><strong>Marginal $</strong> is the change's saving on top of everything ranked above it — the column sums to the true total with no double-counting.</li>
+      <li><strong>$ if applied alone</strong> is the same change compared against your real baseline in isolation; it does not stack with the others.</li>
+      <li>Nothing here is applied automatically — every recommendation is something <strong>you</strong> apply manually.</li>
+      <li>Hover or focus any &#9432; icon for a short plain-language definition of that term.</li>
+    </ul>
+  </details>
 
   <main>
     <section class="card">
@@ -2891,8 +2957,8 @@ def render(stack_result: dict, price_summary: dict, ctx: Any, window: str, meta:
               <th class="col-expand"></th>
               <th class="col-title">Strategy</th>
               <th class="col-badge">Tier</th>
-              <th class="col-money">Marginal $ saved</th>
-              <th class="col-money">$ if applied alone</th>
+              <th class="col-money">Marginal $ saved {info_icon(MARGINAL_TIP)}</th>
+              <th class="col-money">$ if applied alone {info_icon(ALONE_TIP)}</th>
             </tr>
           </thead>
           <tbody>
@@ -3133,6 +3199,70 @@ main { display: flex; flex-direction: column; gap: 24px; }
   .hero-top { flex-direction: column; align-items: flex-start; }
   .bar-row { grid-template-columns: 80px 1fr 64px; }
 }
+
+.basics-strip {
+  background: var(--card-bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 16px;
+  margin-bottom: 24px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+.basics-strip summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+  list-style: none;
+  outline: none;
+}
+.basics-strip summary::-webkit-details-marker { display: none; }
+.basics-strip summary::before { content: "▸ "; color: var(--text-dim); }
+.basics-strip[open] summary::before { content: "▾ "; }
+.basics-strip ul { margin: 10px 0 2px; padding-left: 18px; line-height: 1.6; }
+.basics-strip li { margin-bottom: 4px; }
+
+.info {
+  position: relative;
+  display: inline-block;
+  color: var(--text-dim);
+  font-size: 12px;
+  cursor: help;
+  vertical-align: 0.05em;
+  border-radius: 50%;
+  outline: none;
+}
+.info:hover, .info:focus { color: var(--accent); }
+.info::after {
+  content: attr(data-tip);
+  position: absolute;
+  left: 50%;
+  bottom: 135%;
+  transform: translateX(-50%);
+  background: var(--text);
+  color: var(--bg);
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.4;
+  padding: 7px 9px;
+  border-radius: 8px;
+  width: max-content;
+  max-width: 260px;
+  white-space: normal;
+  text-transform: none;
+  letter-spacing: normal;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.2);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.1s ease;
+  z-index: 20;
+  pointer-events: none;
+}
+.info:hover::after, .info:focus::after {
+  opacity: 1;
+  visibility: visible;
+}
+.col-title .info::after, .strat-title .info::after { left: 0; transform: none; }
 """
 
 _JS = """
@@ -3145,6 +3275,13 @@ document.addEventListener('click', function (e) {
   var willOpen = detail.hidden;
   detail.hidden = !willOpen;
   row.classList.toggle('open', willOpen);
+});
+
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape' && document.activeElement && document.activeElement.classList &&
+      document.activeElement.classList.contains('info')) {
+    document.activeElement.blur();
+  }
 });
 """
 
@@ -3184,11 +3321,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use/write the .cache/sessions_<window>.json cache instead of always re-parsing.",
     )
+    p.add_argument(
+        "--no-color",
+        action="store_true",
+        help="Disable ANSI color in the terminal summary (also honors NO_COLOR env var).",
+    )
     return p
 
 
 def _cache_slug(window: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "_", window)
+
+
+def resolve_out_path(arg) -> Path:
+    """Resolve the --out argument to an absolute path.
+
+    When --out is not given, default to report.html in the CURRENT WORKING
+    DIRECTORY (not relative to this script file) — this matters when the
+    script is run via process substitution (e.g. `python3 <(curl ...)`),
+    where __file__ resolves to something like /dev/fd/11 and a report.html
+    next to it is unwritable.
+    """
+    if arg:
+        return Path(arg).expanduser().resolve()
+    return Path.cwd() / "report.html"
 
 
 def _get_strategies() -> tuple[list, bool, Optional[str]]:
@@ -3209,29 +3365,149 @@ def _get_strategies() -> tuple[list, bool, Optional[str]]:
     return strategies, estimated_ok, estimated_err
 
 
-def print_summary(stack_result: dict, price_summary: dict, window: str) -> None:
-    print("=" * 78)
-    print("  BACKTEST — efficiency score + savings summary")
-    print("=" * 78)
-    print(f"window:                 {window}")
-    print(f"sessions:               {price_summary['n_sessions']}")
-    print(f"turns:                  {price_summary['n_turns']}")
-    print(f"date range:             {price_summary['date_range'][0]} .. {price_summary['date_range'][1]}")
+def _use_color(no_color: bool) -> bool:
+    import os
+    if no_color:
+        return False
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    try:
+        return sys.stdout.isatty()
+    except Exception:
+        return False
+
+
+class _Ansi:
+    """ANSI helper that no-ops every attribute when color is disabled."""
+
+    def __init__(self, enabled: bool):
+        codes = {
+            "reset": "\033[0m",
+            "bold": "\033[1m",
+            "dim": "\033[2m",
+            "green": "\033[32m",
+            "grey": "\033[90m",
+            "yellow": "\033[33m",
+        }
+        if enabled:
+            for k, v in codes.items():
+                setattr(self, k, v)
+        else:
+            for k in codes:
+                setattr(self, k, "")
+
+    def wrap(self, s: str, *codes: str) -> str:
+        if not any(codes):
+            return s
+        return "".join(codes) + s + self.reset
+
+
+_TIER_WORD = {"proven": "PROVEN", "estimated": "ESTIMATE", "flagged": "FLAGGED"}
+
+
+def _truncate(s: str, width: int) -> str:
+    s = s or ""
+    if len(s) <= width:
+        return s
+    if width <= 1:
+        return s[:width]
+    return s[: width - 1] + "…"
+
+
+def _table_border(widths: list, left: str, mid: str, right: str, fill: str = "─") -> str:
+    segs = [fill * (w + 2) for w in widths]
+    return left + mid.join(segs) + right
+
+
+def print_summary(stack_result: dict, price_summary: dict, window: str, no_color: bool = False) -> None:
+    color = _use_color(no_color)
+    a = _Ansi(color)
+
+    score = stack_result["score"]
+    grade = stack_result["grade"]
+    baseline = stack_result["baseline_usd"]
+    optimized_proven = stack_result["optimized_usd_proven"]
+    proven_saved = stack_result["proven_saved_usd"]
+    optimized_all = stack_result["optimized_usd_all"]
+    estimated_additional = stack_result["estimated_additional_usd"]
+    pct_saved = (proven_saved / baseline * 100.0) if baseline else 0.0
+
+    n_sessions = price_summary.get("n_sessions", 0)
+    n_turns = price_summary.get("n_turns", 0)
+    date_range = price_summary.get("date_range", (None, None))
+
+    # ------------------------------------------------------------- SUMMARY
     print()
-    print(f"SCORE:                  {stack_result['score']:.1f}  (grade {stack_result['grade']})")
-    print(f"baseline $:             ${stack_result['baseline_usd']:,.4f}")
-    print(f"optimized (proven) $:   ${stack_result['optimized_usd_proven']:,.4f}")
-    print(f"  -> proven saved $:    ${stack_result['proven_saved_usd']:,.4f}")
-    print(f"optimized (all) $:      ${stack_result['optimized_usd_all']:,.4f}")
-    print(f"  -> additional est $:  ${stack_result['estimated_additional_usd']:,.4f}")
+    print(a.wrap(f"  {grade}  ", a.bold) + a.wrap(f"Score {score:.0f}/100", a.bold) +
+          f"   ({window}, {n_sessions:,} sessions, {n_turns:,} turns, "
+          f"{date_range[0] or '—'} .. {date_range[1] or '—'})")
     print()
-    print("per-strategy (id / tier / confidence / marginal $):")
-    for res in stack_result["results"]:
-        print(
-            f"  {res.id:<24} tier={res.tier:<10} conf={res.confidence:<7} "
-            f"marginal=${res.marginal_saving_usd:,.4f}  standalone=${res.standalone_saving_usd:,.4f}"
+    print(f"  Baseline spend:        {a.wrap(f'${baseline:,.2f}', a.bold)}")
+    print(
+        f"  Proven-optimized:      {a.wrap(f'${optimized_proven:,.2f}', a.bold)}   "
+        + a.wrap(f"(saved ${proven_saved:,.2f}, {pct_saved:.1f}% of baseline)", a.green, a.bold)
+    )
+    print(
+        a.wrap(
+            f"  + estimated, could also save an additional ${estimated_additional:,.2f} "
+            f"(-> as low as ${optimized_all:,.2f}, not counted in the score)",
+            a.dim, a.grey,
         )
-    print("=" * 78)
+    )
+    print()
+
+    # -------------------------------------------------------------- TABLE
+    results = stack_result["results"]
+    order = {"proven": 0, "estimated": 1, "flagged": 2}
+    sorted_results = sorted(results, key=lambda r: (order.get(r.tier, 99), -r.marginal_saving_usd))
+
+    widths = [22, 8, 4, 10, 10]
+    headers = ["Strategy", "Tier", "Conf", "Marginal $", "$ if alone"]
+
+    print(_table_border(widths, "┌", "┬", "┐"))
+    header_cells = [f" {h:<{w}} " for h, w in zip(headers, widths)]
+    print("│" + "│".join(header_cells) + "│")
+    print(_table_border(widths, "├", "┼", "┤"))
+
+    for res in sorted_results:
+        skipped = bool((res.details or {}).get("skipped_in_stack"))
+        title = _truncate(res.title, widths[0])
+        tier_word = _TIER_WORD.get(res.tier, res.tier.upper())
+        conf = _truncate((res.confidence or "")[:4], widths[2])
+
+        if res.tier == "flagged":
+            marginal_str = "—"
+            alone_str = "—"
+        elif skipped:
+            marginal_str = "$0 (no add'l)"
+            alone_str = f"${res.standalone_saving_usd:,.2f}"
+        else:
+            marginal_str = f"${res.marginal_saving_usd:,.2f}"
+            alone_str = f"${res.standalone_saving_usd:,.2f}"
+
+        marginal_str = _truncate(marginal_str, widths[3])
+        alone_str = _truncate(alone_str, widths[4])
+
+        if res.tier == "proven":
+            tier_disp = a.wrap(f"{tier_word:<{widths[1]}}", a.green, a.bold)
+            marginal_disp = a.wrap(f"{marginal_str:>{widths[3]}}", a.green)
+        elif res.tier == "estimated":
+            tier_disp = a.wrap(f"{tier_word:<{widths[1]}}", a.dim, a.grey)
+            marginal_disp = a.wrap(f"{marginal_str:>{widths[3]}}", a.dim, a.grey)
+        else:
+            tier_disp = a.wrap(f"{tier_word:<{widths[1]}}", a.dim, a.grey)
+            marginal_disp = f"{marginal_str:>{widths[3]}}"
+
+        row = (
+            f" {title:<{widths[0]}} │ {tier_disp} │ {conf:<{widths[2]}} │ "
+            f"{marginal_disp} │ {alone_str:>{widths[4]}} "
+        )
+        print("│" + row + "│")
+
+    print(_table_border(widths, "└", "┴", "┘"))
+    print()
+    print("  Rows marked — are not measurable from transcript data; \"no add'l\" strategies")
+    print("  only help standalone, not once other strategies above them are already applied.")
 
 
 def main(argv=None) -> int:
@@ -3267,7 +3543,7 @@ def main(argv=None) -> int:
     stack_result = run_stack(sessions, strategies, ctx)
     price_summary = price_sessions(sessions)
 
-    print_summary(stack_result, price_summary, args.window)
+    print_summary(stack_result, price_summary, args.window, no_color=args.no_color)
 
     meta = {
         "window": args.window,
@@ -3279,10 +3555,17 @@ def main(argv=None) -> int:
 
     html_doc = render(stack_result, price_summary, ctx, args.window, meta)
 
-    out_path = Path(args.out).expanduser() if args.out else Path(__file__).resolve().parent / "report.html"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(html_doc, encoding="utf-8")
+    out_path = resolve_out_path(args.out)
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(html_doc, encoding="utf-8")
+    except OSError as e:
+        fallback_path = Path.cwd() / "report.html"
+        print(f"WARNING: could not write report to {out_path} ({e}); falling back to {fallback_path}")
+        out_path = fallback_path
+        out_path.write_text(html_doc, encoding="utf-8")
     print(f"\nWrote HTML report ({len(html_doc):,} bytes) to {out_path}")
+    print(f"-> open it in a browser for the foldable what/why/how on every recommendation.")
 
     if not args.no_open:
         try:

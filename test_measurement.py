@@ -700,5 +700,96 @@ class TestProvenVsEstimatedNotBlended(unittest.TestCase):
         self.assertGreater(result["estimated_additional_usd"], 0.0)
 
 
+# =============================================================================
+# 13. --out defaults to cwd/report.html, never a path relative to __file__
+# =============================================================================
+
+
+class TestDefaultOutIsCwd(unittest.TestCase):
+    def test_default_out_is_cwd(self):
+        import backtest as backtest_module
+
+        resolved = backtest_module.resolve_out_path(None)
+        self.assertEqual(resolved, Path.cwd() / "report.html")
+
+        # Must be derived from Path.cwd(), NOT from the module's __file__
+        # location (this is what breaks under process substitution, where
+        # __file__ resolves to something like /dev/fd/11).
+        with tempfile.TemporaryDirectory() as td:
+            old_cwd = Path.cwd()
+            try:
+                import os
+
+                os.chdir(td)
+                resolved2 = backtest_module.resolve_out_path(None)
+                self.assertEqual(resolved2, Path(td).resolve() / "report.html")
+                self.assertNotEqual(resolved2.parent, Path(backtest_module.__file__).resolve().parent)
+            finally:
+                os.chdir(old_cwd)
+
+    def test_default_out_is_cwd_cc_backtest(self):
+        import cc_backtest
+
+        resolved = cc_backtest.resolve_out_path(None)
+        self.assertEqual(resolved, Path.cwd() / "report.html")
+
+    def test_explicit_relative_out_resolves_against_cwd(self):
+        import backtest as backtest_module
+
+        resolved = backtest_module.resolve_out_path("myreport.html")
+        self.assertEqual(resolved, Path.cwd() / "myreport.html")
+
+
+# =============================================================================
+# 14. a strategy that would INCREASE cost after higher-priority strategies
+#     must be skipped in the marginal chain, not reported as a negative saving
+# =============================================================================
+
+
+class _CostIncreasingStrategy(Strategy):
+    """A strategy whose transform makes the token stream MORE expensive.
+    Simulates e.g. autocompact re-summarizing an already-shrunk stream and
+    net-adding tokens vs. the pre-transform state."""
+
+    id = "mock-cost-increasing"
+    title = "mock"
+    tier = "proven"
+    priority = 10
+
+    def transform(self, sessions):
+        out = deep_copy_sessions(sessions)
+        for s in out:
+            for t in s.turns:
+                t.output_tokens += 50_000
+        return out
+
+    def analyze(self, sessions, ctx):
+        return StrategyResult(id=self.id, title=self.title, tier=self.tier, confidence="high")
+
+
+class TestNegativeMarginalSkipped(unittest.TestCase):
+    def test_negative_marginal_skipped(self):
+        sessions = _make_stack_fixture()
+        strategies = [_HalveCacheRead(), _CostIncreasingStrategy()]
+        result = run_stack(sessions, strategies, ctx=None)
+
+        by_id = {r.id: r for r in result["results"]}
+        bad = by_id[_CostIncreasingStrategy.id]
+
+        self.assertEqual(bad.marginal_saving_usd, 0.0)
+        self.assertEqual(bad.marginal_saving_tokens, 0)
+        self.assertIn("skipped_in_stack", bad.details)
+        self.assertLess(bad.details["skipped_in_stack"]["standalone_would_be"], 0.0)
+
+        # every marginal must be >= 0
+        for r in result["results"]:
+            self.assertGreaterEqual(r.marginal_saving_usd, 0.0)
+
+        # sum identity must still hold with the skip in place
+        marginal_sum = sum(r.marginal_saving_usd for r in result["results"])
+        expected_total = result["baseline_usd"] - result["optimized_usd_all"]
+        self.assertAlmostEqual(marginal_sum, expected_total, delta=1e-6)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
