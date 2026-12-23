@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-tools/backtest/test_measurement.py — measurement/pricing correctness lock-in
+test_measurement.py — measurement/pricing correctness lock-in
 for the Claude Code token-spend backtester.
 
 Pure stdlib unittest. Every fixture is SYNTHETIC (in-memory dataclasses,
@@ -22,10 +22,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-_CACHE_SCAN_DIR = Path(__file__).resolve().parent.parent / "cache-scan"
-sys.path.insert(0, str(_CACHE_SCAN_DIR))
 
-from core import (  # noqa: E402
+# The tool ships as one file; the former modules are sections of cc_backtest.py.
+import cc_backtest  # noqa: E402
+from cc_backtest import (  # noqa: E402
     Turn,
     Session,
     base_rate,
@@ -36,22 +36,17 @@ from core import (  # noqa: E402
     WRITE_MULT_5M,
     OUTPUT_MULT,
     SONNET5_PRICE_CHANGE_DATE,
-)
-from strategy_base import (  # noqa: E402
     Strategy,
     StrategyResult,
     deep_copy_sessions,
     total_cost,
     total_tokens,
+    run_stack,
+    BacktestContext,
+    extract_assistant_turns,
 )
-from stack import run_stack  # noqa: E402
-from context import BacktestContext  # noqa: E402
 
-from cache_scan import extract_assistant_turns  # noqa: E402
-
-import strat_estimated  # noqa: E402
-import strat_cache  # noqa: E402
-import strat_behavior  # noqa: E402
+strat_estimated = strat_cache = strat_behavior = cc_backtest
 
 
 # =============================================================================
@@ -707,7 +702,7 @@ class TestProvenVsEstimatedNotBlended(unittest.TestCase):
 
 class TestDefaultOutIsCwd(unittest.TestCase):
     def test_default_out_is_cwd(self):
-        import backtest as backtest_module
+        backtest_module = cc_backtest
 
         resolved = backtest_module.resolve_out_path(None)
         self.assertEqual(resolved, Path.cwd() / "report.html")
@@ -734,7 +729,7 @@ class TestDefaultOutIsCwd(unittest.TestCase):
         self.assertEqual(resolved, Path.cwd() / "report.html")
 
     def test_explicit_relative_out_resolves_against_cwd(self):
-        import backtest as backtest_module
+        backtest_module = cc_backtest
 
         resolved = backtest_module.resolve_out_path("myreport.html")
         self.assertEqual(resolved, Path.cwd() / "myreport.html")
